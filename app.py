@@ -18,6 +18,7 @@ ORDERS_DIR = Path(os.environ.get("ORDERS_DIR", "/tmp/orders"))
 ORDERS_DIR.mkdir(parents=True, exist_ok=True)
 READ_TOKEN = os.environ.get("INTAKE_READ_TOKEN", "")
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
+STRIPE_PUBLISHABLE_KEY = os.environ.get("STRIPE_PUBLISHABLE_KEY", "")
 SITE_BASE = os.environ.get("SITE_BASE_URL", "https://buzz-hive-life.github.io/cyberbee-print-site")
 
 TIERS = {
@@ -147,20 +148,19 @@ async def upload_order(
 def create_checkout(payload: dict = Body(...)):
     order_id = str(payload.get("order_id") or "").strip()
     tier = str(payload.get("service_tier") or "").strip().lower()
+    embedded = bool(payload.get("embedded", False))
     if not order_id or "/" in order_id or ".." in order_id:
         raise HTTPException(status_code=400, detail="valid order_id required")
     if tier not in TIERS:
         raise HTTPException(status_code=400, detail=f"service_tier must be one of {sorted(TIERS)}")
+    if embedded and not STRIPE_PUBLISHABLE_KEY:
+        raise HTTPException(status_code=503, detail="STRIPE_PUBLISHABLE_KEY not configured")
 
     amount_cents, label = TIERS[tier]
     base = SITE_BASE.rstrip("/")
-    success_url = f"{base}/?paid={urllib.parse.quote(order_id)}&session_id={{CHECKOUT_SESSION_ID}}"
-    cancel_url = f"{base}/?cancelled={urllib.parse.quote(order_id)}"
 
     form = {
         "mode": "payment",
-        "success_url": success_url,
-        "cancel_url": cancel_url,
         "client_reference_id": order_id,
         "metadata[order_id]": order_id,
         "metadata[service_tier]": tier,
@@ -169,8 +169,16 @@ def create_checkout(payload: dict = Body(...)):
         "line_items[0][price_data][unit_amount]": str(amount_cents),
         "line_items[0][price_data][product_data][name]": label,
     }
+    if embedded:
+        form["ui_mode"] = "embedded"
+        form["redirect_on_completion"] = "if_required"
+        form["return_url"] = f"{base}/?paid={urllib.parse.quote(order_id)}&session_id={{CHECKOUT_SESSION_ID}}"
+    else:
+        form["success_url"] = f"{base}/?paid={urllib.parse.quote(order_id)}&session_id={{CHECKOUT_SESSION_ID}}"
+        form["cancel_url"] = f"{base}/?cancelled={urllib.parse.quote(order_id)}"
 
     meta_f = ORDERS_DIR / order_id / "order.json"
+    meta = None
     if meta_f.is_file():
         meta = json.loads(meta_f.read_text())
         cust_email = (meta.get("order") or {}).get("email")
@@ -178,21 +186,26 @@ def create_checkout(payload: dict = Body(...)):
             form["customer_email"] = str(cust_email).strip()
 
     sess = _stripe_req("POST", "/checkout/sessions", form)
-    if meta_f.is_file():
+    if meta is not None:
         meta["stripe_session_id"] = sess.get("id")
         meta["service_tier"] = tier
         meta["amount_cents"] = amount_cents
         meta_f.write_text(json.dumps(meta, indent=2))
 
-    return {
+    resp = {
         "ok": True,
-        "checkout_url": sess.get("url"),
         "session_id": sess.get("id"),
         "order_id": order_id,
         "service_tier": tier,
         "amount_cents": amount_cents,
         "currency": "cad",
     }
+    if embedded:
+        resp["client_secret"] = sess.get("client_secret")
+        resp["publishable_key"] = STRIPE_PUBLISHABLE_KEY
+    else:
+        resp["checkout_url"] = sess.get("url")
+    return resp
 
 
 @app.get("/checkout/status")
