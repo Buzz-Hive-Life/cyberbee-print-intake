@@ -3,10 +3,13 @@ import hashlib
 import json
 import os
 import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
@@ -14,8 +17,16 @@ MAX_PDF_BYTES = 25 * 1024 * 1024
 ORDERS_DIR = Path(os.environ.get("ORDERS_DIR", "/tmp/orders"))
 ORDERS_DIR.mkdir(parents=True, exist_ok=True)
 READ_TOKEN = os.environ.get("INTAKE_READ_TOKEN", "")
+STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
+SITE_BASE = os.environ.get("SITE_BASE_URL", "https://buzz-hive-life.github.io/cyberbee-print-site")
 
-app = FastAPI(title="cyberbee-print-intake", version="0.1.0")
+TIERS = {
+    "fill": (3900, "Cyber-Bee Print & Mail — Fill, Print & Mail"),
+    "print": (600, "Cyber-Bee Print & Mail — Print & Mail"),
+    "fax": (200, "Cyber-Bee Print & Mail — One-Off Fax"),
+}
+
+app = FastAPI(title="cyberbee-print-intake", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -34,9 +45,34 @@ def _check_read_auth(authorization: Optional[str]) -> None:
         raise HTTPException(status_code=403, detail="invalid token")
 
 
+def _stripe_req(method: str, path: str, form: Optional[dict] = None) -> dict:
+    if not STRIPE_SECRET_KEY:
+        raise HTTPException(status_code=503, detail="STRIPE_SECRET_KEY not configured")
+    data = urllib.parse.urlencode(form).encode() if form is not None else None
+    req = urllib.request.Request(
+        f"https://api.stripe.com/v1/{path.lstrip('/')}",
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {STRIPE_SECRET_KEY}",
+            "User-Agent": "cyberbee-print-intake/0.2.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:400]
+        raise HTTPException(status_code=502, detail=f"Stripe HTTP {e.code}: {detail}")
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "cyberbee-print-intake"}
+    return {
+        "ok": True,
+        "service": "cyberbee-print-intake",
+        "stripe_configured": bool(STRIPE_SECRET_KEY),
+    }
 
 
 @app.post("/upload")
@@ -104,6 +140,88 @@ async def upload_order(
         "bytes": len(raw),
         "sha256": digest,
         "status": "received",
+    }
+
+
+@app.post("/checkout")
+def create_checkout(payload: dict = Body(...)):
+    order_id = str(payload.get("order_id") or "").strip()
+    tier = str(payload.get("service_tier") or "").strip().lower()
+    if not order_id or "/" in order_id or ".." in order_id:
+        raise HTTPException(status_code=400, detail="valid order_id required")
+    if tier not in TIERS:
+        raise HTTPException(status_code=400, detail=f"service_tier must be one of {sorted(TIERS)}")
+
+    amount_cents, label = TIERS[tier]
+    base = SITE_BASE.rstrip("/")
+    success_url = f"{base}/?paid={urllib.parse.quote(order_id)}&session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{base}/?cancelled={urllib.parse.quote(order_id)}"
+
+    form = {
+        "mode": "payment",
+        "success_url": success_url,
+        "cancel_url": cancel_url,
+        "client_reference_id": order_id,
+        "metadata[order_id]": order_id,
+        "metadata[service_tier]": tier,
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "cad",
+        "line_items[0][price_data][unit_amount]": str(amount_cents),
+        "line_items[0][price_data][product_data][name]": label,
+    }
+
+    meta_f = ORDERS_DIR / order_id / "order.json"
+    if meta_f.is_file():
+        meta = json.loads(meta_f.read_text())
+        cust_email = (meta.get("order") or {}).get("email")
+        if cust_email and "@" in str(cust_email):
+            form["customer_email"] = str(cust_email).strip()
+
+    sess = _stripe_req("POST", "/checkout/sessions", form)
+    if meta_f.is_file():
+        meta["stripe_session_id"] = sess.get("id")
+        meta["service_tier"] = tier
+        meta["amount_cents"] = amount_cents
+        meta_f.write_text(json.dumps(meta, indent=2))
+
+    return {
+        "ok": True,
+        "checkout_url": sess.get("url"),
+        "session_id": sess.get("id"),
+        "order_id": order_id,
+        "service_tier": tier,
+        "amount_cents": amount_cents,
+        "currency": "cad",
+    }
+
+
+@app.get("/checkout/status")
+def checkout_status(session_id: str = Query(..., min_length=10)):
+    if "/" in session_id or ".." in session_id:
+        raise HTTPException(status_code=400, detail="invalid session_id")
+    sess = _stripe_req("GET", f"/checkout/sessions/{urllib.parse.quote(session_id)}")
+    payment_status = sess.get("payment_status")
+    order_id = sess.get("client_reference_id") or (sess.get("metadata") or {}).get("order_id") or ""
+    paid = payment_status == "paid"
+
+    if paid and order_id and "/" not in order_id and ".." not in order_id:
+        meta_f = ORDERS_DIR / order_id / "order.json"
+        if meta_f.is_file():
+            meta = json.loads(meta_f.read_text())
+            meta["status"] = "paid"
+            meta["payment_status"] = payment_status
+            meta["stripe_session_id"] = session_id
+            meta["paid_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            meta_f.write_text(json.dumps(meta, indent=2))
+
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "order_id": order_id,
+        "payment_status": payment_status,
+        "paid": paid,
+        "amount_total": sess.get("amount_total"),
+        "currency": sess.get("currency"),
     }
 
 
